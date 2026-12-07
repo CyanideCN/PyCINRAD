@@ -3,6 +3,8 @@
 
 import warnings
 import datetime
+from io import BytesIO
+from os import PathLike
 from pathlib import Path
 from collections import namedtuple, defaultdict
 from typing import Union, Optional, List, Any, Generator
@@ -23,7 +25,6 @@ ScanConfigPA = namedtuple("ScanConfigPA", PA_SDD_cut.fields.keys())
 utc_offset = datetime.timedelta(hours=8)
 
 utc8_tz = datetime.timezone(utc_offset)
-
 
 def epoch_seconds_to_utc(epoch_seconds: float) -> datetime.datetime:
     r"""Convert epoch seconds to UTC datetime"""
@@ -69,6 +70,10 @@ def infer_type(f: Any, filename: str) -> tuple:
     f.seek(116)
     if f.read(9) == b"CINRAD/CC":
         radartype = "CC"
+    f.seek(0)
+    magic = f.read(7)
+    if magic == b"CINRADC":
+        radartype = "CC"
     # Read information from filename (if applicable)
     if filename.startswith("RADA"):
         spart = filename.split("-")
@@ -83,6 +88,24 @@ def infer_type(f: Any, filename: str) -> tuple:
     return code, radartype
 
 
+def _special_radial_dtype(raw: bytes) -> Optional[np.dtype]:
+    for dtype in (S_SPECIAL_500_dtype, S_SPECIAL_dtype):
+        if len(raw) < 2 * dtype.itemsize or len(raw) % dtype.itemsize:
+            continue
+        radials = np.frombuffer(raw, dtype=dtype)
+        gates = dtype["r"].shape[0]
+        if np.all(
+            (radials["a"] == 1)
+            & (radials["gate_num_r"] == gates)
+            & (radials["gate_num_v"] == gates)
+            & (radials["r_pointer"] == 100)
+            & (radials["v_pointer"] == 100 + gates)
+            & (radials["w_pointer"] == 100 + 2 * gates)
+        ):
+            return dtype
+    return None
+
+
 class CinradReader(RadarBase):
     r"""
     Class reading old-version CINRAD data.
@@ -92,8 +115,6 @@ class CinradReader(RadarBase):
 
         radar_type (str): Type of the radar.
 
-        file_name (str): Name of the file, only used when `file` argument is
-        a file object.
     """
 
     def __init__(
@@ -102,48 +123,32 @@ class CinradReader(RadarBase):
         radar_type: Optional[str] = None,
     ):
         super().__init__()
-        f = prepare_file(file)
-        filename = Path(file).name if isinstance(file, str) else ""
-        self.code, t_infer = infer_type(f, filename)
-        if radar_type:
-            if t_infer != radar_type:
+        filename = Path(file).name if isinstance(file, (str, PathLike)) else ""
+        self.site_info = {}
+        with prepare_file(file) as f:
+            self.code, t_infer = infer_type(f, filename)
+            self.radartype = radar_type or t_infer
+            if radar_type and t_infer != radar_type:
                 warnings.warn(
                     "Contradictory information from input radar type and"
-                    "radar type detected from input file."
+                    " radar type detected from input file."
                 )
-            self.radartype = radar_type
-        else:
-            if not t_infer:
+            if not self.radartype:
                 raise RadarDecodeError(
                     "Unable to determine the file type. Use `radar_type` keyword"
-                    "to specify the radar type."
+                    " to specify the radar type."
                 )
-            self.radartype = t_infer
-        self.site_info = {}
-        f.seek(0)
-        if self.radartype in ["SA", "SB"]:
-            self._SAB_reader(f)
-        elif self.radartype in ["CA", "CB"]:
-            self._SAB_reader(f, dtype="CAB")
-        elif self.radartype == "CC2":
-            self._CC2_reader(f)
-        else:
-            try:
-                if self.radartype == "CC":
-                    self._CC_reader(f)
-                elif self.radartype in ["SC", "CD"]:
-                    self._CD_reader(f)
-                else:
-                    raise RadarDecodeError("Unrecognized data")
-            except Exception as err:
-                # Currently there's no good way to differentiate the special
-                # SC/CC files, so catch the exception of normal decoding process
-                # and try this one if possible
-                try:
-                    f.seek(0)
-                    self._SAB_reader(f, dtype="special")
-                except:
-                    raise err
+            f.seek(0)
+            flag = f.read(16)
+            f.seek(0)
+            if self.radartype in ["SA", "SB"]:
+                self._SAB_reader(f)
+            elif self.radartype in ["CA", "CB"]:
+                self._SAB_reader(f, dtype="CAB")
+            elif self.radartype == "CC2":
+                self._CC2_reader(f)
+            else:
+                self._CC_CD_reader(f, flag)
         if "longitude" in self.site_info:
             self.stationlon = self.site_info["longitude"]
         if "latitude" in self.site_info:
@@ -158,7 +163,37 @@ class CinradReader(RadarBase):
             self.name = self.code
         if self.code == None and self.name:
             self.code = self.name
-        f.close()
+
+    def _CC_CD_reader(self, f: Any, flag: bytes):
+        if (
+            self.radartype in ["CC", "SC", "CD"]
+            and flag[14:16] == b"\x01\x00"
+            and not flag.startswith(b"CINRADC")
+        ):
+            raw = f.read()
+            radial_dtype = _special_radial_dtype(raw)
+            if radial_dtype is not None:
+                dtype = "special_500" if radial_dtype == S_SPECIAL_500_dtype else "special"
+                self._SAB_reader(BytesIO(raw), dtype=dtype)
+                # The radial clock in these records uses Beijing time.
+                self.scantime -= utc_offset
+                self._use_radial_azimuth = True
+                return
+            f.seek(0)
+        try:
+            if self.radartype == "CC":
+                self._CC_reader(f)
+            elif self.radartype in ["SC", "CD"]:
+                self._CD_reader(f)
+            else:
+                raise RadarDecodeError("Unrecognized data")
+        except Exception as err:
+            # Preserve the original fallback for unidentified legacy records.
+            try:
+                f.seek(0)
+                self._SAB_reader(f, dtype="special")
+            except Exception:
+                raise err
 
     def _SAB_reader(self, f: Any, dtype: str = "SAB"):
         ANGLE_CONVERSION = (180 / 4096) * 0.125
@@ -167,8 +202,8 @@ class CinradReader(RadarBase):
             radar_dtype = SAB_dtype
         elif dtype == "CAB":
             radar_dtype = CAB_dtype
-        elif dtype == "special":
-            radar_dtype = S_SPECIAL_dtype
+        elif dtype in ["special", "special_500"]:
+            radar_dtype = S_SPECIAL_500_dtype if dtype == "special_500" else S_SPECIAL_dtype
             _header_size = 132
         data = np.frombuffer(f.read(), dtype=radar_dtype)
         deltday = datetime.timedelta(days=int(data["day"][0]))
@@ -222,7 +257,7 @@ class CinradReader(RadarBase):
             out_data[idx]["azimuth"] = self.azimuth[b[idx] : b[idx + 1]]
             out_data[idx]["RF"] = np.ma.masked_not_equal(da["vel"], 1)
         angleindex = np.arange(0, data["el_num"][-1], 1)
-        if dtype == "special":
+        if dtype in ["special", "special_500"]:
             self.angleindex_r = self.angleindex_v = angleindex
         else:
             self.angleindex_r = np.delete(angleindex, [1, 3])
@@ -235,13 +270,19 @@ class CinradReader(RadarBase):
             "name": self.decode(header["cStation"][0], "gbk"),
             "code": self.decode(header["cStationNumber"][0], "utf-8")[:5],
         }
+        lon = int(header["lLongitudeValue"][0]) / 3600000
+        lat = int(header["lLatitudeValue"][0]) / 3600000
+        if -180 <= lon <= 180 and -90 <= lat <= 90 and (lon or lat):
+            self.site_info.update(
+                longitude=lon, latitude=lat, height=int(header["lHeight"][0]) / 1000
+            )
         scan_mode = header["ucScanMode"][0]
         if scan_mode < 100:
             raise NotImplementedError("Only VPPI scan mode is supported")
         stop_angle = scan_mode - 100
         self.scantime = localdatetime_to_utc(
             datetime.datetime(
-                header["ucEYear1"][0] * 100 + header["ucEYear2"][0],
+                int(header["ucEYear1"][0]) * 100 + int(header["ucEYear2"][0]),
                 header["ucEMonth"][0],
                 header["ucEDay"][0],
                 header["ucEHour"][0],
@@ -384,7 +425,9 @@ class CinradReader(RadarBase):
 
     def get_nrays(self, scan: int) -> int:
         r"""Get number of radials in certain scan"""
-        if self.radartype in ["SA", "SB", "CA", "CB"]:
+        if self.radartype in ["SA", "SB", "CA", "CB"] or getattr(
+            self, "_use_radial_azimuth", False
+        ):
             return len(self.data[scan]["azimuth"])
         elif self.radartype == "CC":
             return 512
@@ -393,7 +436,9 @@ class CinradReader(RadarBase):
 
     def get_azimuth_angles(self, scans: Optional[int] = None) -> np.ndarray:
         r"""Get index of input azimuth angle (radian)"""
-        if self.radartype in ["SA", "SB", "CA", "CB", "CC2"]:
+        if self.radartype in ["SA", "SB", "CA", "CB", "CC2"] or getattr(
+            self, "_use_radial_azimuth", False
+        ):
             if scans is None:
                 return self.azimuth
             else:
@@ -422,6 +467,9 @@ class CinradReader(RadarBase):
             return self.el
         else:
             return self.el[scans]
+
+    def _get_resolution(self, tilt: int, dtype: str) -> Number_T:
+        return self.Rreso if dtype == "REF" else self.Vreso
 
     def get_raw(
         self, tilt: int, drange: Number_T, dtype: str
@@ -492,9 +540,9 @@ class CinradReader(RadarBase):
             xarray.Dataset: Data.
         """
         task = getattr(self, "task_name", None)
-        reso = self.Rreso if dtype == "REF" else self.Vreso
+        reso = self._get_resolution(tilt, dtype)
         ret = self.get_raw(tilt, drange, dtype)
-        rf_flag = (dtype in ["VEL", "SW"]) and ("RF" in self.data[tilt])
+        rf_flag = isinstance(ret, tuple)
         x, y, z, d, a = self.projection(reso)
         shape = ret[0].shape[1] if rf_flag else ret.shape[1]
         if rf_flag:

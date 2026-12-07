@@ -5,6 +5,7 @@
 
 from cinrad.io.base import RadarBase, prepare_file
 from cinrad.io.level2 import *
+from cinrad.io._ar2v import _AR2VData
 from cinrad.io.level3 import *
 
 
@@ -14,6 +15,8 @@ def read_level2(filename: str) -> RadarBase:
         magic = file.read(4)
     if magic == b"RSTM":
         return StandardData(filename)
+    elif magic == b"AR2V":
+        return _AR2VData(filename)
     else:
         return CinradReader(filename)
 
@@ -44,6 +47,8 @@ def read_auto(filename: str) -> RadarBase:
             return StandardData(filename)
         else:
             raise Exception("Unknown standard radar type")
+    elif flag[0:4] == b"AR2V":
+        return _AR2VData(filename)
     elif flag[0:2] == b"\x01\x00":
         return PhasedArrayData(filename)
     elif flag[0:3] == b"MOC":
@@ -52,6 +57,11 @@ def read_auto(filename: str) -> RadarBase:
         return SWAN(filename)
     sc_flag = flag[100:106]
     cc_flag = flag[116:122]
-    if flag[14:16] == b"\x01\x00" or sc_flag == b"CINRAD" or cc_flag == b"CINRAD":
+    if (
+        flag.startswith(b"CINRADC")
+        or flag[14:16] == b"\x01\x00"
+        or sc_flag == b"CINRAD"
+        or cc_flag == b"CINRAD"
+    ):
         return CinradReader(filename)
     raise Exception("Unknown radar type")
