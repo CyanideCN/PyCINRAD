@@ -293,7 +293,6 @@ class VCS(object):
             _lon = i["longitude"].values
             _lat = i["latitude"].values
             r, x, y = grid_2d(i[self.dtype].values, _lon, _lat)
-            r, x, y = grid_2d(i[self.dtype].values, _lon, _lat)
             r_data.append(r)
             x_data.append(x)
             y_data.append(y)
@@ -320,9 +319,9 @@ class VCS(object):
         x = np.linspace(0, 1, spacing) * np.ones(r.shape[0])[:, np.newaxis]
         ret = Dataset(
             {
-                self.dtype: DataArray(r, dims=["distance", "tilt"]),
-                "y_cor": DataArray(h, dims=["distance", "tilt"]),
-                "x_cor": DataArray(x, dims=["distance", "tilt"]),
+                self.dtype: DataArray(r, dims=["tilt", "distance"]),
+                "y_cor": DataArray(h, dims=["tilt", "distance"]),
+                "x_cor": DataArray(x, dims=["tilt", "distance"]),
             }
         )
         r_attr = self.attrs.copy()
