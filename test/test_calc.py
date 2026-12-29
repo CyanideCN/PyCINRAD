@@ -29,6 +29,28 @@ def test_vil_cy2py():
     vil2 = vert_integrated_liquid_py(a, b, c)
     assert np.allclose(vil, vil2)
 
+
+def test_vil_does_not_mutate_distance():
+    a = np.arange(0, 64, 1, dtype=np.double).reshape(4, 4, 4)
+    b = np.ascontiguousarray(np.broadcast_to(np.arange(0, 4), (4, 4)), dtype=np.double)
+    c = np.arange(0, 4, 1, dtype=np.double)
+    before = b.copy()
+
+    vert_integrated_liquid_py(a, b, c)
+
+    assert np.array_equal(b, before)
+
+
+def test_vil_repeated_calls_are_consistent():
+    a = np.arange(0, 64, 1, dtype=np.double).reshape(4, 4, 4)
+    b = np.ascontiguousarray(np.broadcast_to(np.arange(0, 4), (4, 4)), dtype=np.double)
+    c = np.arange(0, 4, 1, dtype=np.double)
+
+    first = vert_integrated_liquid_py(a, b, c)
+    second = vert_integrated_liquid_py(a, b, c)
+
+    assert np.allclose(first, second)
+
 def test_et():
     a = np.arange(0, 27, 1, dtype=np.double).reshape(3, 3, 3)
     b = np.broadcast_to(np.arange(0, 3), (3, 3))
