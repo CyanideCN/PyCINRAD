@@ -705,6 +705,7 @@ class StandardData(RadarBase):
                 if el_num not in data.keys():
                     data[el_num] = defaultdict(list)
                     aux[el_num] = defaultdict(list)
+                ray_index = len(aux[el_num]["azimuth"])
                 aux[el_num]["azimuth"].append(radial_header["azimuth"][0])
                 aux[el_num]["elevation"].append(radial_header["elevation"][0])
                 for _ in range(radial_header["moment_number"][0]):
@@ -731,7 +732,12 @@ class StandardData(RadarBase):
                     # In `StandardData`, the `data` dictionary stores raw data instead of data
                     # calibrated by scale and offset.
                     # The calibration process is moved to `get_raw` part.
-                    data[el_num][dtype].append(data_body)
+                    # A radial can omit a moment or contain a zero-length block.
+                    # Reserved code 0 is masked by get_raw, preserving ray positions.
+                    rows = data[el_num][dtype]
+                    while len(rows) < ray_index:
+                        rows.append(np.zeros_like(data_body))
+                    rows.append(data_body)
                 radial_state = radial_header["radial_state"][0]
                 if radial_state in [0, 3]:
                     # Start of tilt or volume scan
@@ -745,6 +751,12 @@ class StandardData(RadarBase):
                 # Decode broken files as much as possible
                 warnings.warn("Broken compressed file detected.", RuntimeWarning)
                 break
+        # Include trailing gaps only for moments observed in this tilt.
+        for tilt, moments in data.items():
+            nrays = len(aux[tilt]["azimuth"])
+            for rows in moments.values():
+                while len(rows) < nrays:
+                    rows.append(np.zeros_like(rows[0]))
         self.data = data
         self.aux = aux
         self.el = [i.elev for i in self.scan_config]
