@@ -211,6 +211,7 @@ def quick_vild(r_list: Volume_T) -> Dataset:
         xarray.Dataset: Vertically integrated liquid
     """
     r_data, d, a, elev = _extract(r_list, "REF")
+    r_data[np.isnan(r_data)] = 0
     i = r_list[0]
     vild = vert_integrated_liquid(
         r_data.astype(np.double),
