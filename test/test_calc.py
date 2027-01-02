@@ -56,3 +56,40 @@ def test_et_cy2py():
     et2 = echo_top_py(a, b, c, 0)
 
     assert np.array_equal(et, et2)
+
+
+def test_quick_vild_no_echo_in_lower_tilt():
+    from xarray import Dataset, DataArray
+    from cinrad.calc import quick_vil, quick_vild
+
+    azimuth = np.linspace(0, 2 * np.pi, 360, endpoint=False)
+    distance = np.arange(1, 11, dtype=np.double)
+    vol = list()
+    # no echo (NaN) in the lowest tilt, echo in the two above
+    for elev, ref_value in zip([0.5, 1.5, 2.4], [np.nan, 40.0, 45.0]):
+        ref = np.full((360, 10), ref_value)
+        ds = Dataset(
+            {
+                "REF": DataArray(
+                    ref, coords=[azimuth, distance], dims=["azimuth", "distance"]
+                )
+            }
+        )
+        ds.attrs = dict(
+            range=10,
+            tangential_reso=1.0,
+            elevation=elev,
+            site_longitude=120.0,
+            site_latitude=30.0,
+        )
+        vol.append(ds)
+
+    vil = quick_vil(vol)["VIL"].values
+    vild = quick_vild(vol)["VILD"].values
+    assert np.isfinite(vil[0, 4])
+    # the empty tilt counts as no echo, as in quick_vil
+    col = np.array([0.0, 40.0, 45.0]).reshape(3, 1, 1)
+    true_vild = vert_integrated_liquid(
+        col, np.array([[5.0]]), np.array([0.5, 1.5, 2.4]), density=True
+    )[0, 0]
+    assert np.isclose(vild[0, 4], true_vild)
